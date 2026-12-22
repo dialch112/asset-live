@@ -79,9 +79,10 @@ th:first-child,td:first-child{text-align:left}
   <div class="top">
     <div>
       <h1>내 자산 실시간</h1>
-      <div class="live"><span class="dot" id="dot"></span><span id="status">불러오는 중</span><span id="pills"></span></div>
+      <div class="live"><span class="dot" id="dot"></span><span id="status">불러오는 중</span><span id="pills"></span> <span id="syncNote" style="color:var(--muted,#888);font-size:12px"></span></div>
     </div>
     <div class="tools" style="margin:0">
+      <button class="btn" id="lockBtn" type="button">수정 잠금 해제</button>
       <button class="btn" id="exportBtn" type="button">내보내기</button>
       <button class="btn" id="importBtn" type="button">불러오기</button>
       <input type="file" id="importFile" accept="application/json" hidden>
@@ -133,7 +134,7 @@ th:first-child,td:first-child{text-align:left}
     <div class="scroll"><table class="edit"><thead><tr>
       <th>계좌</th><th>종목</th><th>자산군</th><th>유형 · 코드</th><th>수량</th><th>평단</th><th>현재가</th><th>평가액</th><th>수익률</th><th></th>
     </tr></thead><tbody id="rows"></tbody></table></div>
-    <p class="note">보유 수량과 평단은 이 브라우저에만 저장되고 서버로 보내지 않습니다. 시세 조회 때는 종목 코드(와 지갑 주소)만 전송됩니다. 다른 기기에서 보려면 내보내기와 불러오기를 쓰세요. 달러 종목은 위 환율로 원화 환산하며, 평단도 같은 환율로 환산하므로 환율 변동분이 손익에 섞입니다.</p>
+    <p class="note">보유 수량과 평단은 서버 저장소에 보관되어 기기 간에 동기화됩니다(주소를 아는 사람은 볼 수 있고, 수정은 비밀번호가 필요합니다). 서버 연결이 안 되면 이 브라우저에만 저장됩니다. 달러 종목은 위 환율로 원화 환산하며, 평단도 같은 환율로 환산하므로 환율 변동분이 손익에 섞입니다.</p>
   </section>
 </div>
 <datalist id="acctList"></datalist>
@@ -161,7 +162,8 @@ const uid=()=>Math.random().toString(36).slice(2,9);
 /* ---------- 저장 (이 브라우저) ---------- */
 const KEY='asset-live.v1',HKEY='asset-live.history.v1';
 function load(k,def){try{const v=localStorage.getItem(k);return v?JSON.parse(v):def}catch(e){return def}}
-function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){setStatus('이 브라우저에 저장하지 못했습니다')}}
+function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){setStatus('이 브라우저에 저장하지 못했습니다')}
+  if(k===KEY||k===HKEY)schedulePush()}
 let state=load(KEY,{fx:1450,holdings:[]}),history=load(HKEY,[]),range=0;
 const saveState=()=>save(KEY,state);
 
@@ -405,9 +407,59 @@ $('importFile').addEventListener('change',async e=>{
   e.target.value='';
 });
 
+
+/* ---------- 서버 동기화 ---------- */
+const PKEY='asset-live.pin';
+let sync={on:false,canEdit:false,msg:'',timer:null,pulled:false};
+const getPin=()=>{try{return localStorage.getItem(PKEY)||''}catch(e){return ''}};
+function syncLabel(){const b=$('lockBtn');if(!b)return;b.textContent=sync.canEdit?'수정 잠금':'수정 잠금 해제';
+  const n=$('syncNote');if(n)n.textContent=!sync.on?'서버 저장소 미연결(이 브라우저에만 저장)':sync.canEdit?'서버에 자동 저장 중':'보기 전용(수정하려면 잠금 해제)'}
+async function pullRemote(){
+  try{
+    const r=await fetch('/api/sync',{cache:'no-store'});
+    if(!r.ok){sync.on=false;syncLabel();sync.pulled=true;return}
+    sync.on=true;const j=await r.json();
+    if(j.data&&j.data.state&&Array.isArray(j.data.state.holdings)){
+      state=j.data.state;history=Array.isArray(j.data.history)?j.data.history:[];
+      try{localStorage.setItem(KEY,JSON.stringify(state));localStorage.setItem(HKEY,JSON.stringify(history))}catch(e){}
+      $('fx').value=state.fx||'';buildRows();refreshAll();fetchQuotes();fetchWallet();
+    }
+    sync.pulled=true;
+    if(getPin())await checkPin(true);
+    syncLabel();
+    if(sync.canEdit&&!(j.data&&j.data.state)&&state.holdings.length)schedulePush();
+  }catch(e){sync.on=false;sync.pulled=true;syncLabel()}
+}
+async function checkPin(silent){
+  try{
+    const r=await fetch('/api/sync',{method:'POST',headers:{'x-edit-pin':getPin()}});
+    sync.canEdit=r.ok;
+    if(!r.ok&&!silent)alert(r.status===401?'비밀번호가 맞지 않습니다':'서버 설정이 아직 끝나지 않았습니다 ('+r.status+')');
+    if(!r.ok&&r.status===401){try{localStorage.removeItem(PKEY)}catch(e){}}
+  }catch(e){sync.canEdit=false}
+  syncLabel();return sync.canEdit;
+}
+function schedulePush(){
+  if(!sync.on||!sync.canEdit||!sync.pulled)return;
+  clearTimeout(sync.timer);sync.timer=setTimeout(pushRemote,800);
+}
+async function pushRemote(){
+  try{
+    const r=await fetch('/api/sync',{method:'PUT',headers:{'x-edit-pin':getPin(),'content-type':'application/json'},body:JSON.stringify({state,history})});
+    if(!r.ok){setStatus('서버 저장 실패 ('+r.status+')');if(r.status===401){sync.canEdit=false;syncLabel()}}
+  }catch(e){setStatus('서버 저장 실패')}
+}
+$('lockBtn').addEventListener('click',async()=>{
+  if(sync.canEdit){try{localStorage.removeItem(PKEY)}catch(e){}sync.canEdit=false;syncLabel();return}
+  if(!sync.on){alert('서버 저장소가 아직 연결되지 않았습니다. 매뉴얼의 동기화 단계를 먼저 끝내 주세요.');return}
+  const v=prompt('수정 비밀번호를 입력하세요');if(!v)return;
+  try{localStorage.setItem(PKEY,v)}catch(e){}
+  if(await checkPin(false))pushRemote();
+});
+
 /* ---------- 시작 ---------- */
 $('fx').value=state.fx||'';
-buildRows();refreshAll();fetchQuotes();fetchWallet();
+buildRows();refreshAll();fetchQuotes();fetchWallet();pullRemote();syncLabel();
 setInterval(()=>{if(!document.hidden)fetchQuotes()},5000);
 setInterval(()=>{if(!document.hidden)fetchWallet()},60000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){fetchQuotes();fetchWallet()}});
