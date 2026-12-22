@@ -1,0 +1,7 @@
+{
+  "name": "asset-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "개인 자산 실시간 대시보드",
+  "engines": { "node": ">=18" }
+}
