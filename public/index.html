@@ -105,7 +105,7 @@ th:first-child,td:first-child{text-align:left}
       </div>
     </div>
     <div id="chart"></div>
-    <p class="note">이 브라우저에서 페이지를 열어 둔 날마다 하루 한 번 마지막 값이 기록됩니다. 기록은 이 브라우저에만 저장됩니다.</p>
+    <p class="note">페이지를 열어 둔 날마다 하루 한 번 마지막 값이 기록됩니다. 잠금 해제된 기기의 기록은 서버에 저장됩니다.</p>
   </section>
 
   <div class="row">
@@ -128,6 +128,7 @@ th:first-child,td:first-child{text-align:left}
       <button class="btn" data-add="upbit" type="button">+ 업비트 코인</button>
       <button class="btn" data-add="kr" type="button">+ 국내주식</button>
       <button class="btn" data-add="us" type="button">+ 미국주식</button>
+      <button class="btn" data-add="pf" type="button">+ 지갑(전체 체인)</button>
       <button class="btn" data-add="wallet" type="button">+ 지갑 토큰</button>
       <button class="btn" data-add="manual" type="button">+ 직접 입력</button>
     </div>
@@ -142,7 +143,7 @@ th:first-child,td:first-child{text-align:left}
 <script>
 const CLASSES=['코인','국내주식','해외주식','ETF·연금','비상장'];
 const SOURCES=['구글 AI','Npay 비상장 앱','증권사 앱','직접 입력'];
-const KINDS={upbit:'업비트',kr:'국내',us:'미국',wallet:'지갑',manual:'직접'};
+const KINDS={upbit:'업비트',kr:'국내',us:'미국',wallet:'지갑',pf:'전체 체인',manual:'직접'};
 const CHAINS={ethereum:'이더리움',base:'베이스',arbitrum:'아비트럼',bsc:'BNB',optimism:'옵티미즘',polygon:'폴리곤'};
 const NATIVE={ethereum:'coingecko:ethereum',base:'coingecko:ethereum',arbitrum:'coingecko:ethereum',optimism:'coingecko:ethereum',bsc:'coingecko:binancecoin',polygon:'coingecko:matic-network'};
 const nf=new Intl.NumberFormat('ko-KR');
@@ -168,16 +169,17 @@ let state=load(KEY,{fx:1450,holdings:[]}),history=load(HKEY,[]),range=0;
 const saveState=()=>save(KEY,state);
 
 /* ---------- 시세 ---------- */
-let Q={ts:0,upbit:{},kr:{},us:{},ll:{},fx:null,errors:{}},W={},lastErr={quotes:null,wallet:null};
+let Q={ts:0,upbit:{},kr:{},us:{},ll:{},fx:null,errors:{}},W={},PF={},lastErr={quotes:null,wallet:null};
 function llKey(h){return h.contract?(h.chain+':'+h.contract.toLowerCase()):(NATIVE[h.chain]||'')}
 function livePrice(h){
   if(h.k==='upbit'){const x=Q.upbit[h.code];return x?{p:x.price,chg:x.chg,cur:'KRW'}:null}
   if(h.k==='kr'){const x=Q.kr[h.code];return x&&x.price?{p:x.price,chg:x.chg,cur:'KRW'}:null}
   if(h.k==='us'){const x=Q.us[h.code];return x?{p:x.price,chg:x.chg,cur:'USD'}:null}
+  if(h.k==='pf'){const x=PF[pfKey(h)];return x&&x.ts?{p:x.total,chg:null,cur:'USD'}:null}
   if(h.k==='wallet'){const x=Q.ll[llKey(h)];return x?{p:x.price,chg:null,cur:'USD'}:null}
   return null;
 }
-function curOf(h){return h.k==='us'||h.k==='wallet'?'USD':'KRW'}
+function curOf(h){return h.k==='us'||h.k==='wallet'||h.k==='pf'?'USD':'KRW'}
 function fxRate(){return (Q.fx&&Q.fx.usdkrw)||state.fx||0}
 function priceOf(h){
   const lv=livePrice(h);
@@ -185,7 +187,8 @@ function priceOf(h){
   if(h.k==='manual'||h.mp)return {p:h.mp||0,chg:null,auto:false};
   return {p:0,chg:null,auto:false,missing:true};
 }
-function qtyOf(h){if(h.k==='wallet'){const w=W[walletKey(h)];return w&&typeof w.bal==='number'?w.bal:null}return h.q||0}
+const pfKey=h=>{const a=(h.addr||'').trim();return /^0x/i.test(a)?a.toLowerCase():a};
+function qtyOf(h){if(h.k==='pf')return 1;if(h.k==='wallet'){const w=W[walletKey(h)];return w&&typeof w.bal==='number'?w.bal:null}return h.q||0}
 function walletKey(h){return h.chain+'|'+(h.addr||'')+'|'+(h.contract||'')}
 function valueOf(h){const q=qtyOf(h)||0,f=curOf(h)==='USD'?fxRate():1;return q*priceOf(h).p*f}
 function costOf(h){const q=qtyOf(h)||0,f=curOf(h)==='USD'?fxRate():1;return q*(h.avg||0)*f}
@@ -225,6 +228,20 @@ async function fetchWallet(){
     refreshAll();
   }catch(e){lastErr.wallet=String(e.message||e);renderStatus()}
 }
+const PF_ERR={no_key:'ZERION_API_KEY 설정 필요',bad_key:'API 키가 올바르지 않음',no_db:'서버 저장소 미연결',not_saved:'잠금 해제 후 저장되면 조회됩니다',limit:'무료 조회 한도 초과',preparing:'지갑 데이터 준비 중',timeout:'응답 지연, 자동 재시도'};
+async function fetchPf(){
+  const as=[...new Set(state.holdings.filter(h=>h.k==='pf').map(pfKey).filter(a=>/^0x[0-9a-f]{40}$/.test(a)||/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)))];
+  if(!as.length)return;
+  await Promise.all(as.map(async a=>{
+    try{
+      const r=await fetch('/api/portfolio?address='+encodeURIComponent(a),{cache:'no-store'});
+      const j=await r.json().catch(()=>({error:'HTTP '+r.status}));
+      if(!r.ok)throw new Error(j.error||'HTTP '+r.status);
+      PF[a]=j;
+    }catch(e){PF[a]={...(PF[a]||{}),error:PF_ERR[e.message]||'조회 실패 ('+e.message+')'}}
+  }));
+  refreshAll();recordToday();
+}
 function afterQuotes(){
   if(Q.fx&&Q.fx.usdkrw&&!state.fxManual){state.fx=Math.round(Q.fx.usdkrw*100)/100;$('fx').value=state.fx}
   refreshAll();recordToday();
@@ -256,6 +273,7 @@ function renderStatus(){
     const bad=Object.keys(er).filter(k=>k.startsWith(g+':')).length;add(l+(bad?' 일부 실패 '+bad:' 정상'),bad>0);
   });
   if(state.holdings.some(h=>h.k==='wallet')){const bad=Object.values(W).filter(w=>w.error).length||(lastErr.wallet?1:0);add('지갑'+(bad?' 실패 '+bad:' 정상'),bad>0)}
+  if(state.holdings.some(h=>h.k==='pf')){const bad=Object.values(PF).filter(x=>x.error).length;add('전체 체인 지갑'+(bad?' 실패 '+bad:Object.keys(PF).length?' 정상':' 조회 중'),bad>0)}
   if(er.fx)add('환율 조회 실패(입력값 사용)',true);
 }
 function renderTiles(){
@@ -335,12 +353,16 @@ function buildRows(){
       const ad=bind(mk('input',{type:'text',className:'addr',placeholder:'지갑 주소 0x...'}),'addr',false,()=>{fetchWallet()});
       const ct=bind(mk('input',{type:'text',className:'addr',placeholder:'토큰 컨트랙트 (비우면 기본 코인)'}),'contract',false,()=>{fetchWallet();fetchQuotes()});
       codeEls.push(document.createTextNode(' '),ch,mk('br'),ad,mk('br'),ct);
+    }else if(h.k==='pf'){
+      const ad=mk('input',{type:'text',className:'addr',placeholder:'지갑 주소 (0x... 또는 솔라나)'});ad.value=h.addr||'';
+      ad.addEventListener('change',()=>{h.addr=ad.value.trim();saveState();refreshAll();setTimeout(fetchPf,2500)});
+      codeEls.push(mk('br'),ad);
     }else if(h.k!=='manual'){
       const cd=mk('input',{type:'text',className:'s',placeholder:h.k==='upbit'?'BTC':h.k==='kr'?'005930':'NVDA'});
       cd.value=h.code||'';cd.addEventListener('input',()=>{h.code=cd.value.trim().toUpperCase();saveState()});
       cd.addEventListener('change',()=>{fetchQuotes()});codeEls.push(document.createTextNode(' '),cd);
     }
-    const qEl=h.k==='wallet'?mk('span'):bind(mk('input',{type:'number',step:'any',min:'0'}),'q',true);
+    const qEl=h.k==='wallet'||h.k==='pf'?mk('span'):bind(mk('input',{type:'number',step:'any',min:'0'}),'q',true);
     const avg=bind(mk('input',{type:'number',step:'any',min:'0'}),'avg',true);
     const priceTxt=mk('span'),chgTxt=mk('span',{className:'sub'}),stale=mk('span',{className:'stale'});
     const priceCell=[priceTxt,chgTxt,stale];
@@ -353,26 +375,48 @@ function buildRows(){
       ms=mk('select');SOURCES.forEach(c=>ms.appendChild(mk('option',{value:c,textContent:c})));ms.value=h.ms||SOURCES[0];ms.style.display='none';
       ms.addEventListener('change',()=>{h.ms=ms.value;saveState()});
       priceCell.push(mp,mk('br'),md,mk('br'),ms);
+      if(h.k==='manual'&&/두나무/.test(h.n||'')){
+        const lk=mk('a',{href:'https://ustock.naver.com/stock/389930?selectedTab=market_value',target:'_blank',rel:'noopener',textContent:'Npay 시세 열기'});
+        lk.className='sub';lk.style.color='var(--accent)';priceCell.push(lk);
+      }
     }
     const val=mk('span'),ret=mk('span');
     const del=mk('button',{type:'button',className:'del',title:'이 종목 삭제',textContent:'×'});del.setAttribute('aria-label','종목 삭제');
     del.addEventListener('click',()=>{state.holdings.splice(idx,1);saveState();buildRows();fetchQuotes();fetchWallet();refreshAll()});
     [td(acct),td(name),td(sc),td(codeEls),td(qEl,true),td(avg),td(priceCell,true),td(val,true),td(ret,true),td(del)].forEach(c=>tr.appendChild(c));
     body.appendChild(tr);
-    refs.push({h,qEl,priceTxt,chgTxt,stale,mp,md,ms,val,ret});
+    let det=null;
+    if(h.k==='pf'){const dr=document.createElement('tr');det=mk('td');det.colSpan=10;dr.appendChild(det);body.appendChild(dr)}
+    refs.push({det,h,qEl,priceTxt,chgTxt,stale,mp,md,ms,val,ret});
   });
+}
+const usd=n=>(n<0?'-':'')+'$'+nf.format(Math.abs(n)<1?Math.round(Math.abs(n)*1e4)/1e4:Math.round(Math.abs(n)*100)/100);
+function renderPf(r){
+  const x=PF[pfKey(r.h)]||{};
+  r.priceTxt.textContent=x.ts?usd(x.total):(x.error?'':'조회 중');
+  r.chgTxt.textContent=x.ts?new Date(x.ts).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'})+' 조회':'';
+  const dup=state.holdings.some(h=>h.k==='wallet'&&pfKey(h)&&pfKey(h)===pfKey(r.h));
+  r.stale.textContent=[x.error,dup?'같은 주소의 지갑 토큰 행과 중복 합산됨':''].filter(Boolean).join(' · ');
+  if(r.pfTs===x.ts)return;r.pfTs=x.ts;
+  r.det.textContent='';if(!x.ts)return;
+  const de=mk('details'),su=mk('summary',{textContent:'자산 '+x.count+'개 보기'+(x.unpriced?' (가격 없는 자산 '+x.unpriced+'개는 합계 제외)':'')});su.style.cursor='pointer';
+  const tb=mk('table'),b=mk('tbody');
+  x.items.forEach(i=>{const t=mk('tr');[i.sym,i.chain,(i.proto||'지갑')+(i.type==='loan'?' · 대출':''),nf.format(Math.round(i.qty*1e6)/1e6),usd(i.value)].forEach((v,n)=>t.appendChild(mk('td',{textContent:v,className:n>2?'r':''})));b.appendChild(t)});
+  tb.appendChild(b);de.append(su,tb);r.det.appendChild(de);
 }
 function updateRowOutputs(){
   refs.forEach(r=>{
     const h=r.h,pr=priceOf(h),cur=curOf(h),isManual=!pr.auto;
     if(h.k==='wallet'){const q=qtyOf(h);r.qEl.textContent=q===null?'조회 중':nf.format(Math.round(q*1e6)/1e6)}
+    if(h.k==='pf'){renderPf(r);r.val.textContent=pr.auto?full(valueOf(h)):'-';
+      const c=costOf(h),pl=valueOf(h)-c;r.ret.textContent=pr.auto&&c?pct(pl/c*100):'-';r.ret.className=cls(pl);return}
     r.mp.style.display=isManual?'':'none';r.md.style.display=isManual?'':'none';r.ms.style.display=isManual?'':'none';
     r.priceTxt.style.display=isManual?'none':'';
     if(pr.auto){r.priceTxt.textContent=(cur==='USD'?'$':'')+nf.format(pr.p<1?Math.round(pr.p*1e6)/1e6:Math.round(pr.p*100)/100)+(cur==='KRW'?'원':'');
       r.chgTxt.textContent=pr.chg==null?'':pct(pr.chg);r.chgTxt.className='sub '+(pr.chg==null?'':cls(pr.chg))}
     else{r.chgTxt.textContent=h.k==='manual'?'':'자동 조회 실패 · 직접 입력';r.chgTxt.className='sub'}
     const d=isManual&&h.md?daysAgo(h.md):null;
-    r.stale.textContent=d!==null&&d>=7?d+'일 전 가격':'';
+    r.stale.textContent=d!==null&&d>=1?d+'일 전 가격':'';
     const v=valueOf(h),c=costOf(h),pl=v-c;
     r.val.textContent=full(v);r.ret.textContent=c?pct(pl/c*100):'-';r.ret.className=cls(pl);
   });
@@ -381,7 +425,8 @@ function updateRowOutputs(){
 /* ---------- 이벤트 ---------- */
 document.querySelectorAll('[data-add]').forEach(b=>b.addEventListener('click',()=>{
   const k=b.dataset.add;
-  const base={id:uid(),a:'',n:'',c:k==='upbit'||k==='wallet'?'코인':k==='kr'?'국내주식':k==='us'?'해외주식':'비상장',k,code:'',q:0,avg:0,mp:0,md:today(),ms:SOURCES[0]};
+  const base={id:uid(),a:'',n:'',c:k==='upbit'||k==='wallet'||k==='pf'?'코인':k==='kr'?'국내주식':k==='us'?'해외주식':'비상장',k,code:'',q:0,avg:0,mp:0,md:today(),ms:SOURCES[0]};
+  if(k==='pf'){base.a='개인지갑';base.n='전체 체인';base.addr=''}
   if(k==='wallet'){base.chain='ethereum';base.addr='';base.contract=''}
   state.holdings.push(base);saveState();buildRows();refreshAll();
   const f=document.getElementById('a'+base.id);if(f)f.focus();
@@ -410,25 +455,28 @@ $('importFile').addEventListener('change',async e=>{
 
 /* ---------- 서버 동기화 ---------- */
 const PKEY='asset-live.pin';
-let sync={on:false,canEdit:false,msg:'',timer:null,pulled:false};
+let sync={on:false,canEdit:false,msg:'',timer:null,pulled:false,base:0,dirty:false};
 const getPin=()=>{try{return localStorage.getItem(PKEY)||''}catch(e){return ''}};
 function syncLabel(){const b=$('lockBtn');if(!b)return;b.textContent=sync.canEdit?'수정 잠금':'수정 잠금 해제';
   const n=$('syncNote');if(n)n.textContent=!sync.on?'서버 저장소 미연결(이 브라우저에만 저장)':sync.canEdit?'서버에 자동 저장 중':'보기 전용(수정하려면 잠금 해제)'}
-async function pullRemote(){
+async function pullRemote(force){
+  const base0=sync.base;
   try{
     const r=await fetch('/api/sync',{cache:'no-store'});
-    if(!r.ok){sync.on=false;syncLabel();sync.pulled=true;return}
-    sync.on=true;const j=await r.json();
-    if(j.data&&j.data.state&&Array.isArray(j.data.state.holdings)){
+    if(!r.ok){if(!sync.pulled)sync.on=false;syncLabel();sync.pulled=true;return}
+    sync.on=true;const j=await r.json(),up=(j.data&&j.data.updated)||0;
+    if(!force&&(sync.dirty||pushing||sync.base!==base0))return;
+    const changed=up!==sync.base||!sync.pulled;sync.base=up;
+    if(changed&&j.data&&j.data.state&&Array.isArray(j.data.state.holdings)){
       state=j.data.state;history=Array.isArray(j.data.history)?j.data.history:[];
       try{localStorage.setItem(KEY,JSON.stringify(state));localStorage.setItem(HKEY,JSON.stringify(history))}catch(e){}
-      $('fx').value=state.fx||'';buildRows();refreshAll();fetchQuotes();fetchWallet();
+      $('fx').value=state.fx||'';buildRows();refreshAll();fetchQuotes();fetchWallet();fetchPf();
     }
     sync.pulled=true;
     if(getPin())await checkPin(true);
     syncLabel();
     if(sync.canEdit&&!(j.data&&j.data.state)&&state.holdings.length)schedulePush();
-  }catch(e){sync.on=false;sync.pulled=true;syncLabel()}
+  }catch(e){if(!sync.pulled)sync.on=false;sync.pulled=true;syncLabel()}
 }
 async function checkPin(silent){
   try{
@@ -441,13 +489,19 @@ async function checkPin(silent){
 }
 function schedulePush(){
   if(!sync.on||!sync.canEdit||!sync.pulled)return;
-  clearTimeout(sync.timer);sync.timer=setTimeout(pushRemote,800);
+  sync.dirty=true;clearTimeout(sync.timer);sync.timer=setTimeout(pushRemote,800);
 }
+let pushing=false;
 async function pushRemote(){
+  if(pushing){schedulePush();return}
+  pushing=true;sync.dirty=false;
   try{
-    const r=await fetch('/api/sync',{method:'PUT',headers:{'x-edit-pin':getPin(),'content-type':'application/json'},body:JSON.stringify({state,history})});
-    if(!r.ok){setStatus('서버 저장 실패 ('+r.status+')');if(r.status===401){sync.canEdit=false;syncLabel()}}
-  }catch(e){setStatus('서버 저장 실패')}
+    const r=await fetch('/api/sync',{method:'PUT',headers:{'x-edit-pin':getPin(),'content-type':'application/json'},body:JSON.stringify({state,history,base:sync.base})});
+    if(r.ok){sync.base=(await r.json()).updated}
+    else if(r.status===409){clearTimeout(sync.timer);sync.dirty=false;await pullRemote(true);$('syncNote').textContent='다른 기기의 최신 내용을 불러왔습니다. 방금 수정한 값을 확인하세요'}
+    else{sync.dirty=true;$('syncNote').textContent='서버 저장 실패 ('+r.status+')';if(r.status===401){sync.canEdit=false;syncLabel()}}
+  }catch(e){sync.dirty=true;$('syncNote').textContent='서버 저장 실패, 다음 수정 때 다시 시도합니다'}
+  pushing=false;
 }
 $('lockBtn').addEventListener('click',async()=>{
   if(sync.canEdit){try{localStorage.removeItem(PKEY)}catch(e){}sync.canEdit=false;syncLabel();return}
@@ -461,8 +515,8 @@ $('lockBtn').addEventListener('click',async()=>{
 $('fx').value=state.fx||'';
 buildRows();refreshAll();fetchQuotes();fetchWallet();pullRemote();syncLabel();
 setInterval(()=>{if(!document.hidden)fetchQuotes()},5000);
-setInterval(()=>{if(!document.hidden)fetchWallet()},60000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){fetchQuotes();fetchWallet()}});
+setInterval(()=>{if(!document.hidden){fetchWallet();fetchPf()}},60000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){fetchQuotes();fetchWallet();fetchPf();if(sync.pulled)pullRemote()}});
 setInterval(renderStatus,1000);
 </script>
 </body>
