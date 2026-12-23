@@ -36,10 +36,14 @@ module.exports = async (req, res) => {
       const b = readBody(req);
       if (!b.state || !Array.isArray(b.state.holdings) || !Array.isArray(b.history || []))
         return res.status(400).json({ error: 'bad_data' });
-      const out = JSON.stringify({ state: b.state, history: b.history || [], updated: Date.now() });
+      const raw = await redis(['GET', KEY]);
+      const cur = raw ? JSON.parse(raw).updated || 0 : 0;
+      if (cur !== (Number(b.base) || 0)) return res.status(409).json({ error: 'conflict' }); // 다른 기기가 먼저 저장함
+      const updated = Date.now();
+      const out = JSON.stringify({ state: b.state, history: b.history || [], updated });
       if (out.length > 500000) return res.status(413).json({ error: 'too_big' });
       await redis(['SET', KEY, out]);
-      return res.status(200).json({ ok: true });
+      return res.status(200).json({ ok: true, updated });
     }
     res.status(405).end();
   } catch (e) {
